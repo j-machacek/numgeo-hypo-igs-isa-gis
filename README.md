@@ -8,7 +8,8 @@ This repository provides a standalone Fortran implementation of the hypoplastic 
 
 The implementation is derived from the finite element code **numgeo** and exposes the model for use in **Abaqus** through a user material workflow (**UMAT**).
 
-## Background
+
+## Background and scope of the implementation
 
 The constitutive implementation used here originates from **numgeo** ([www.numgeo.de](https://www.numgeo.de/)), which is freely available for **academic and commercial use**.
 
@@ -20,8 +21,6 @@ For most users, the **easiest and most convenient way** to work with these mater
 
 This repository is intended for users who specifically want to access the implementation in a **Fortran/Abaqus UMAT** context.
 
-## Scope of the implementation
-
 The shared implementation covers:
 
 - the hypoplastic base model of von Wolffersdorff [1],
@@ -31,6 +30,41 @@ The shared implementation covers:
 - projection onto the **isotropic stress limit curve** (also referred to here as the **Bauer curve**) according to [5].
 
 Details of the projection method and its influence on the numerical response are discussed in [5].
+
+
+## Model variants
+
+- `Hypo-IGS`: Hypoplasticity with the intergranular strain extension according to Niemunis and Herle [2].
+
+- `Hypo-ISA`: Hypoplasticity with intergranular strain anisotropy according to Fuentes et al. [3].
+
+- `Hypo-GIS`: Hypoplasticity with the generalised intergranular strain concept according to Mugele et al. [4].
+
+### Numerical integration
+
+The implementation currently includes two integration schemes:
+
+- **Forward Euler**
+- **Euler–Richardson** with adaptive subincrementation
+
+Depending on the chosen settings and loading path, optional stress projection can be used as discussed in [5].
+
+### Documentation
+
+Detailed model documentation is available in the **numgeo online documentation**.
+
+#### Hypo-IGS
+- [Reference Manual](https://j-machacek.github.io/numgeo/reference/material/mechanical/hypoplasticity_igs.html#hypo-igs)
+- [Theory Manual](https://j-machacek.github.io/numgeo/theory/constitutive-models/mechanical-models/hypo-igs.html)
+
+#### Hypo-ISA
+- [Reference Manual](https://j-machacek.github.io/numgeo/reference/material/mechanical/hypoplasticity_isa.html)
+- [Theory Manual](https://j-machacek.github.io/numgeo/theory/constitutive-models/mechanical-models/hypo-isa.html)
+
+#### Hypo-GIS
+- [Reference Manual](https://j-machacek.github.io/numgeo/reference/material/mechanical/hypoplasticity_gis.html)
+
+
 
 ## Repository contents
 
@@ -45,25 +79,6 @@ The core files in this repository are:
 - `precision_.f90`  
   Definition of numerical kinds and precision settings used by the implementation.
 
-## Model variants
-
-### Hypo-IGS
-Hypoplasticity with the intergranular strain extension according to Niemunis and Herle [2].
-
-### Hypo-ISA
-Hypoplasticity with intergranular strain anisotropy according to Fuentes et al. [3].
-
-### Hypo-GIS
-Hypoplasticity with the generalised intergranular strain concept according to Mugele et al. [4].
-
-## Numerical integration
-
-The implementation currently includes two integration schemes:
-
-- **Forward Euler**
-- **Euler–Richardson** with adaptive subincrementation
-
-Depending on the chosen settings and loading path, optional stress projection can be used to improve robustness and avoid overstressing effects discussed in [5].
 
 ## Recommended usage
 
@@ -82,20 +97,6 @@ This repository is intended for users who want to use the constitutive implement
 
 Because this repository contains an extracted implementation from a larger code base, some surrounding infrastructure available in numgeo is intentionally not included here. The supplied compatibility module therefore provides the helper functionality required by the standalone material code.
 
-## Documentation
-
-Detailed model documentation is available in the **numgeo online documentation**.
-
-### Hypo-IGS
-- [Reference Manual](https://j-machacek.github.io/numgeo/reference/material/mechanical/hypoplasticity_igs.html#hypo-igs)
-- [Theory Manual](https://j-machacek.github.io/numgeo/theory/constitutive-models/mechanical-models/hypo-igs.html)
-
-### Hypo-ISA
-- [Reference Manual](https://j-machacek.github.io/numgeo/reference/material/mechanical/hypoplasticity_isa.html)
-- [Theory Manual](https://j-machacek.github.io/numgeo/theory/constitutive-models/mechanical-models/hypo-isa.html)
-
-### Hypo-GIS
-- [Reference Manual](https://j-machacek.github.io/numgeo/reference/material/mechanical/hypoplasticity_gis.html)
 
 ## Citation
 
@@ -104,6 +105,7 @@ If you use this code in academic work, please cite:
 > Machacek, J., Tafili, M., Grandas-Tavera, C. E., 2026.  
 > *Overshooting of hypoplastic models with intergranular strain: manifestation, implications and remedy*.  
 > *International Journal for Numerical and Analytical Methods in Geomechanics*.
+
 
 ## References
 
@@ -130,6 +132,7 @@ https://doi.org/10.1016/j.compgeo.2024.106480
 [5] Machacek, J., Tafili, M., Grandas-Tavera, C. E., 2026.  
 *Overshooting of hypoplastic models with intergranular strain: manifestation, implications and remedy*.  
 International Journal for Numerical and Analytical Methods in Geomechanics.
+
 
 ## Notes
 
