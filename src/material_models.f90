@@ -16,6 +16,7 @@
 !>### History
 !>* 11.04.2026, J. Machacek - Initial version
 !>* 12.04.2026, M. Tafili - Added ISA and GIS
+!>* 12.04.2026, J. Machacek - Correct typos and broken linnks
 
 !
 ! Abaqus user subroutine for constitutive models
@@ -94,8 +95,8 @@ subroutine umat(stress,statev,ddsdde,sse,spd,scd,rpl,ddsddt,drplde,drpldt, &
     ! Hypoplasticity with intergranular strain extension
     !
     
-    ! Documentation of the required properties for the Hypo-IGS model can be found in the online numgeo documentation:
-    ! https://j-machacek.github.io/numgeo/reference/material/mechanical/hypoplasticity_igs.html#hypo-igs
+    ! Documentation of the required properties for the Hypo-GIS model can be found in the online numgeo documentation:
+    ! https://j-machacek.github.io/numgeo/reference/material/mechanical/hypoplasticity_gis.html
     
     if (nprops /= 18) then 
       write(*,*) 'Error: nprops not correct for Hypo-GIS model. required nprops = ', 18
@@ -127,8 +128,8 @@ subroutine umat(stress,statev,ddsdde,sse,spd,scd,rpl,ddsddt,drplde,drpldt, &
     ! Hypoplasticity with intergranular strain extension
     !
     
-    ! Documentation of the required properties for the Hypo-IGS model can be found in the online numgeo documentation:
-    ! https://j-machacek.github.io/numgeo/reference/material/mechanical/hypoplasticity_igs.html#hypo-igs
+    ! Documentation of the required properties for the Hypo-ISA model can be found in the online numgeo documentation:
+    ! https://j-machacek.github.io/numgeo/reference/material/mechanical/hypoplasticity_isa.html
     
     if (nprops /= 16) then 
       write(*,*) 'Error: nprops not correct for Hypo-ISA model. required nprops = ', 16
