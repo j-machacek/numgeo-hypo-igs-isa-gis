@@ -15,6 +15,7 @@
 !
 !>### History
 !>* 11.04.2026, J. Machacek - Initial version
+!>* 12.04.2026, M. Tafili - Added ISA and GIS
 
 !
 ! Abaqus user subroutine for constitutive models
@@ -85,7 +86,73 @@ subroutine umat(stress,statev,ddsdde,sse,spd,scd,rpl,ddsddt,drplde,drpldt, &
 
     call hypoplasticity_isa_igs_gis(stress,statev,ddsdde,dstran,time,dtime,ntens,nstatev,props, &
                                     nprops,opt_props,noptprops,noel,npt,kstep,kinc,'IGS')
-      
+    
+    
+  elseif (index(model,'Hypo-GIS') > 0) then
+
+    !
+    ! Hypoplasticity with intergranular strain extension
+    !
+    
+    ! Documentation of the required properties for the Hypo-IGS model can be found in the online numgeo documentation:
+    ! https://j-machacek.github.io/numgeo/reference/material/mechanical/hypoplasticity_igs.html#hypo-igs
+    
+    if (nprops /= 18) then 
+      write(*,*) 'Error: nprops not correct for Hypo-GIS model. required nprops = ', 18
+      stop
+    end if 
+    
+    if (nstatev /= 45) then 
+      write(*,*) 'Error: nstatev not correct for Hypo-GIS model. required nstatev = ', 45
+      stop
+    end if 
+    
+    ! set optional properties
+    noptprops = 7             ! number of optional constants (parameters) for the constitutive model
+    allocate(opt_props(noptprops)) ; opt_props = 0.0_rk
+    opt_props(1) = 1e-2_rk    ! minimum mean effective stress (positive = compression)
+    opt_props(2) = 0.0_rk     ! phantom elasticity: youngs modulus
+    opt_props(3) = 0.45_rk    ! phantom elasticity: poisson ratio
+    opt_props(4) = 0.0_rk     ! cut off friction angle for projection on MN surface
+    opt_props(5) = 0.0_rk     ! bulk modulus of water for locally undrained conditions
+    opt_props(6) = 1.0_rk     ! integrator, 1 = Forward Euler, 2 = Euler Richardson
+    opt_props(7) = 0.0_rk     ! cut off friction angle for projection on MN surface
+
+    call hypoplasticity_isa_igs_gis(stress,statev,ddsdde,dstran,time,dtime,ntens,nstatev,props, &
+                                    nprops,opt_props,noptprops,noel,npt,kstep,kinc,'GIS')
+    
+  elseif (index(model,'Hypo-ISA') > 0) then
+
+    !
+    ! Hypoplasticity with intergranular strain extension
+    !
+    
+    ! Documentation of the required properties for the Hypo-IGS model can be found in the online numgeo documentation:
+    ! https://j-machacek.github.io/numgeo/reference/material/mechanical/hypoplasticity_igs.html#hypo-igs
+    
+    if (nprops /= 16) then 
+      write(*,*) 'Error: nprops not correct for Hypo-ISA model. required nprops = ', 16
+      stop
+    end if 
+    
+    if (nstatev /= 43) then 
+      write(*,*) 'Error: nstatev not correct for Hypo-ISA model. required nstatev = ', 43
+      stop
+    end if 
+    
+    ! set optional properties
+    noptprops = 7             ! number of optional constants (parameters) for the constitutive model
+    allocate(opt_props(noptprops)) ; opt_props = 0.0_rk
+    opt_props(1) = 1e-2_rk    ! minimum mean effective stress (positive = compression)
+    opt_props(2) = 0.0_rk     ! phantom elasticity: youngs modulus
+    opt_props(3) = 0.45_rk    ! phantom elasticity: poisson ratio
+    opt_props(4) = 0.0_rk     ! cut off friction angle for projection on MN surface
+    opt_props(5) = 0.0_rk     ! bulk modulus of water for locally undrained conditions
+    opt_props(6) = 1.0_rk     ! integrator, 1 = Forward Euler, 2 = Euler Richardson
+    opt_props(7) = 0.0_rk     ! cut off friction angle for projection on MN surface
+
+    call hypoplasticity_isa_igs_gis(stress,statev,ddsdde,dstran,time,dtime,ntens,nstatev,props, &
+                                    nprops,opt_props,noptprops,noel,npt,kstep,kinc,'ISA')
   else
 	  
     write(*,*) ' '
