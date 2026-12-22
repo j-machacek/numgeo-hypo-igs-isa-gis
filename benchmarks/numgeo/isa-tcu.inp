@@ -1,0 +1,175 @@
+** numgeo | isa-tcu | unit cube in kPa
+** Author: Jan Machacek, jan-machacek@outlook.com
+*Node
+1, 0.0, 0.0, 0.0
+2, 1.0, 0.0, 0.0
+3, 1.0, 1.0, 0.0
+4, 0.0, 1.0, 0.0
+5, 0.0, 0.0, 1.0
+6, 1.0, 0.0, 1.0
+7, 1.0, 1.0, 1.0
+8, 0.0, 1.0, 1.0
+*Element, type=u8-solid-3d
+1, 1, 2, 3, 4, 5, 6, 7, 8
+*Elset, elset=soil
+1
+*Nset, nset=n1
+1
+*Nset, nset=n2
+2
+*Nset, nset=n3
+3
+*Nset, nset=n4
+4
+*Nset, nset=n5
+5
+*Nset, nset=n6
+6
+*Nset, nset=n7
+7
+*Nset, nset=n8
+8
+*Solid section, elset=soil, material=sand
+*Material, name=sand, phases=1
+*Mechanical=Hypo-ISA
+0.577, 4000000., 0.27, 0.677, 1.054, 1.15, 0.14, 2.5
+3.6, 0.0001, 0.1, 1.5, 1.5, 0.02, 300., 0.1
+*Optional mechanical parameter
+min_pressure, 0.01
+phantom_e, 0.
+phantom_nu, 0.45
+projection_dev, 0.
+bulk_water, 0.
+integrator, 1.
+projection_iso, 0.
+isa_update, 1.
+*Density
+1.8
+*Initial conditions, type=stress, homogeneous
+soil, -100.0, -100.0, -100.0
+*Initial conditions, type=state variables
+soil, void_ratio, 0.8
+soil, int_strain11, -5.773502692e-05
+soil, int_strain22, -5.773502692e-05
+soil, int_strain33, -5.773502692e-05
+soil, int_back_strain11, -2.886751346e-05
+soil, int_back_strain22, -2.886751346e-05
+soil, int_back_strain33, -2.886751346e-05
+*Amplitude, name=u2x, type=tabular
+0., 0.
+1., 0.005
+2., 0.0025
+3., 0.015
+*Amplitude, name=u3x, type=tabular
+0., 0.
+1., 0.005
+2., 0.0025
+3., 0.015
+*Amplitude, name=u3y, type=tabular
+0., 0.
+1., 0.005
+2., 0.0025
+3., 0.015
+*Amplitude, name=u4y, type=tabular
+0., 0.
+1., 0.005
+2., 0.0025
+3., 0.015
+*Amplitude, name=u5z, type=tabular
+0., 0.
+1., -0.01
+2., -0.005
+3., -0.03
+*Amplitude, name=u6x, type=tabular
+0., 0.
+1., 0.005
+2., 0.0025
+3., 0.015
+*Amplitude, name=u6z, type=tabular
+0., 0.
+1., -0.01
+2., -0.005
+3., -0.03
+*Amplitude, name=u7x, type=tabular
+0., 0.
+1., 0.005
+2., 0.0025
+3., 0.015
+*Amplitude, name=u7y, type=tabular
+0., 0.
+1., 0.005
+2., 0.0025
+3., 0.015
+*Amplitude, name=u7z, type=tabular
+0., 0.
+1., -0.01
+2., -0.005
+3., -0.03
+*Amplitude, name=u8y, type=tabular
+0., 0.
+1., 0.005
+2., 0.0025
+3., 0.015
+*Amplitude, name=u8z, type=tabular
+0., 0.
+1., -0.01
+2., -0.005
+3., -0.03
+*Step, name=test, inc=1201, maxiter=40
+*Static
+0.0025, 3., 0.0025, 0.0025
+*Solver, simple
+*Boundary
+n1, u1, 0.
+*Boundary
+n1, u2, 0.
+*Boundary
+n1, u3, 0.
+*Boundary, amplitude=u2x
+n2, u1, 1.
+*Boundary
+n2, u2, 0.
+*Boundary
+n2, u3, 0.
+*Boundary, amplitude=u3x
+n3, u1, 1.
+*Boundary, amplitude=u3y
+n3, u2, 1.
+*Boundary
+n3, u3, 0.
+*Boundary
+n4, u1, 0.
+*Boundary, amplitude=u4y
+n4, u2, 1.
+*Boundary
+n4, u3, 0.
+*Boundary
+n5, u1, 0.
+*Boundary
+n5, u2, 0.
+*Boundary, amplitude=u5z
+n5, u3, 1.
+*Boundary, amplitude=u6x
+n6, u1, 1.
+*Boundary
+n6, u2, 0.
+*Boundary, amplitude=u6z
+n6, u3, 1.
+*Boundary, amplitude=u7x
+n7, u1, 1.
+*Boundary, amplitude=u7y
+n7, u2, 1.
+*Boundary, amplitude=u7z
+n7, u3, 1.
+*Boundary
+n8, u1, 0.
+*Boundary, amplitude=u8y
+n8, u2, 1.
+*Boundary, amplitude=u8z
+n8, u3, 1.
+*Output, print
+*Frequency=1
+*Integration point, elset=soil
+S, E, void_ratio
+*End step
+*End input

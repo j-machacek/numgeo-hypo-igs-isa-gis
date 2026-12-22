@@ -3,7 +3,7 @@
 !                      Copyright (C) 2026 Jan Machacek, Patrick Staubach
 !=~~=~~=~~=~~=~~=~~=~~=~~=~~=~~=~~=~~=~~=~~=~~=~~=~~=~~=~~=~~=~~=~~=~~=~~=~~=~~=~~=~~=~~=~~=~~=~~=~~=~=~
 !
-! MODULE: material_hypoplasticity_isa_igs_igs_
+! MODULE: material_hypoplasticity_isa_igs_gis_
 !
 !> author: Jan Machacek, jan-machacek@outlook.com
 !> date: 13.07.2023
@@ -29,6 +29,13 @@
 !>* 14.08.2025, J. Machacek - Add IGS model, add IS aware max. subincrement size to Euler-Richardson
 !>* 25.08.2025, J. Machacek - Added new state variable REL-DENSITY (also allows initialisation of void ratio for target rel. density)
 !>* 16.10.2025, J. Machacek, L. Mugele - Added GIS support
+!>* 02.09.2026, J. Machacek - Robustness overhaul: stage-state re-seeding, scale-invariant error control and
+!>                            failure signalling in the Euler-Richardson scheme, , fixed undefined yield-surface normal in
+!>                            the elastic branch of ISA, reinstated fd-consistency correction (sign-corrected for the mechanical convention), 
+!>                            tr(T) singularity guards, determinant safeguard for the returned tangent, initialisation and bound fixes
+!>* 17.10.2026, J. Machacek - Preserve fractional projection angles, guard hydrostatic MN states, and correct Bauer reference hardening
+!>* 22.12.2026, J. Machacek - Implicit ISA return mapping, new default (ISA_UPDATE = 0: previous explicit update); keep the
+!>                            strain direction of very small increments
 !
 ! References for governing equations:
 !
@@ -111,6 +118,7 @@ module material_hypoplasticity_isa_igs_gis_
     integer(ik) :: INTEGRATOR           ! Integration scheme, 1 = Forward Euler, 2 = Euler Richardson
     integer(ik) :: proj_dev             ! stress projection on MN surface
     integer(ik) :: proj_iso             ! stress projection on Bauer curve
+    integer(ik) :: ISA_UPDATE = 1_ik    ! update of h and c in ISA, 0 = explicit, 1 = implicit return mapping
     contains
       procedure, pass(self) :: collect => controls_collect_properties
   end type controls_ty
@@ -161,9 +169,12 @@ module material_hypoplasticity_isa_igs_gis_
   !>### History
   !>* 13.07.2023, J. Machacek - Initial version (see note!)
   !>* 13.05.2024, J. Machacek - Removed coords from interface (unused)
+  !>* 02.09.2026, J. Machacek - Added optional request_cutback; on integration failure or NaN the committed
+  !>                            state is left untouched, the entry stress is restored and the elastic-range
+  !>                            stiffness of the entry state is returned instead of a zero tangent
   !
   subroutine hypoplasticity_isa_igs_gis(stress,matvar,dds_dde,dstrain,time,dtime,ntens,nmatvar,props, &
-                                        nprops,optprops,noptprops,ielem,igp,istep,iinc,ISmode)
+                                    nprops,optprops,noptprops,ielem,igp,istep,iinc,ISmode,request_cutback)
     use precision_, only: rk, ik, ck
     use compatibility_numgeo_, only: norm_voigt_stress
     implicit none
@@ -185,8 +196,10 @@ module material_hypoplasticity_isa_igs_gis_
     real(rk), dimension(2), intent(in) :: time
     real(rk), intent(in) :: dtime
     character(3), intent(in) :: ISmode
+    logical, intent(out), optional :: request_cutback
 
     logical :: tension_cut
+    logical :: integration_failed
     integer(ik) :: i, j
     real(rk), dimension(ntens,ntens) :: dT_dD_el
     real(rk), dimension(ntens,ntens) :: dT_dD_isa
@@ -195,8 +208,9 @@ module material_hypoplasticity_isa_igs_gis_
     real(rk) :: stress_norm
     
     type(material_properties_ty) :: mat
-    type(variables_ty) :: sv
+    type(variables_ty) :: sv, sv0
     type(controls_ty) :: ctrl
+    type(controls_ty) :: ctrl_fallback
     
     mat%ISmode = ISmode
 	
@@ -205,11 +219,13 @@ module material_hypoplasticity_isa_igs_gis_
     call mat%collect(props,nprops)
     call ctrl%collect(optprops,noptprops)
     call sv%collect(matvar,nmatvar,ntens,ISmode)
+    sv0 = sv
+    
+    ! failure book-keeping: keep the committed (entry) stress
+    integration_failed = .false.
+    if (present(request_cutback)) request_cutback = .false.
     
     if (istep == 1 .and. iinc == 1) then
-      ! initialise reference Bauer void ratio for isotropic stress projection
-      sv%eB0 = sv%e
-      sv%pB = -sum(stress(1:3))/3.0_rk
       ! If void ratio was not specified but relative density
       if (sv%e <= 1e-2_rk .and. sv%Dr /= 0.0_rk) then
         sv%e = (mat%ec0-sv%Dr*(mat%ec0-mat%ed0)) * exp(-(-sum(stress(1:3))/mat%hs)**mat%n)
@@ -226,12 +242,23 @@ module material_hypoplasticity_isa_igs_gis_
     
     call enforce_min_pressure(T_hyp,ntens,ctrl,tension_cut)
 
+    if (istep == 1 .and. iinc == 1) then
+      ! Initialise the Bauer reference from the resolved void ratio and bounded hypoplastic stress.
+      sv%eB0 = sv%e
+      sv%pB = -sum(T_hyp(1:3))/3.0_rk
+    end if
+
+    if (ctrl%ISA_UPDATE /= 0 .and. ctrl%ISA_UPDATE /= 1) then
+      write(*,*) 'ERROR in hypoplasticity_isa_igs_gis: unknown ISA update'
+      stop
+    end if
+
     T_hyp0 = T_hyp
     if (stress_norm /= 0.0_rk) then
       if (ctrl%INTEGRATOR == 1) then
-        call forward_euler(T_hyp,dT_dD_isa,dstrain,dtime,ntens,sv,mat,ctrl)
+        call forward_euler(T_hyp,dT_dD_isa,dstrain,dtime,ntens,sv,mat,ctrl,integration_failed)
       else if (ctrl%INTEGRATOR == 2) then
-        call euler_richards(T_hyp,dT_dD_isa,dstrain,dtime,ntens,sv,mat,ctrl)
+        call euler_richards(T_hyp,dT_dD_isa,dstrain,dtime,ntens,sv,mat,ctrl,integration_failed)
       else
         write(*,*) 'ERROR in hypoplasticity_isa_igs_gis: unknown integration method'
         stop
@@ -241,12 +268,25 @@ module material_hypoplasticity_isa_igs_gis_
         dT_dD_isa = 0.0_rk
     end if
 
-    if (any(isnan(T_hyp))) then
-      T_hyp = T_hyp0
-      dT_dD_isa = 0.0_rk
-    end if
+    if (any(isnan(T_hyp)) .or. any(isnan(dT_dD_isa))) integration_failed = .true.
     
-    if (any(isnan(dT_dD_isa))) dT_dD_isa = 0.0_rk
+    if (integration_failed) then
+      ! The stress-point integration could not deliver a state within tolerance (or produced NaN).
+      ! Restore the entry stress and the committed state variables, hand back the elastic-range stiffness mR*L 
+      ! as a bounded fallback tangent and ask the global solver for a cutback.
+      sv = sv0
+      call update_hypoplasticity(mat,sv0,sv,T_hyp0,ntens)
+      dds_dde = max(mat%mR,1.0_rk) * sv%L
+      if (any(isnan(dds_dde))) then
+        ! last resort (entry state itself inadmissible): bounded isotropic elasticity
+        ctrl%phantom_E  = max( -100.0_rk*sum(T_hyp0(1:3)), 1.0_rk )
+        ctrl%phantom_nu = 0.3_rk
+        T_el = 0.0_rk ; dds_dde = 0.0_rk
+        call phantom_elasticity(ctrl,ntens,0.0_rk*dstrain,T_el,dds_dde)
+      end if
+      if (present(request_cutback)) request_cutback = .true.
+      return
+    end if
     
     sv%phi_mob = get_mobilised_friction_angle(T_hyp,ntens)
     
@@ -295,8 +335,10 @@ module material_hypoplasticity_isa_igs_gis_
   !>* 13.07.2023, J. Machacek - Initial version
   !>* 14.08.2025, J. Machacek - Add IGS model
   !>* 07.01.2025, J. Machacek - update_IGS/ISA/GIS now return stress increments directly
+  !>* 02.09.2026, J. Machacek - Flag insufficient subincrement resolution (MAX_NSUB saturation) via 'failed'
+  !>* 22.12.2026, J. Machacek - Keep the strain direction of very small subincrements
   !
-  subroutine forward_euler(T,dT_dD,dD,dtime,ntens,sv,mat,ctrl)
+  subroutine forward_euler(T,dT_dD,dD,dtime,ntens,sv,mat,ctrl,failed)
     use precision_, only: rk, ik
     use compatibility_numgeo_, only: stress_voigt_to_tensor, roscoe_pq, macaulay, unit_voigt_strain, norm_voigt_strain
     implicit none
@@ -310,6 +352,7 @@ module material_hypoplasticity_isa_igs_gis_
     type(material_properties_ty), intent(in) :: mat
     type(controls_ty), intent(in) :: ctrl
     type(variables_ty), intent(inout) :: sv
+    logical, intent(out) :: failed
     
     real(rk), dimension(ntens,ntens) :: tmp_nxn
     real(rk), dimension(ntens,ntens) :: dT_dD_sub
@@ -329,14 +372,21 @@ module material_hypoplasticity_isa_igs_gis_
     dD_dt = 0.0_rk
     if (dtime /= 0.0_rk) dD_dt = dD / dtime
 
+    failed = .false.
+
     max_size = min( mat%R/10, ctrl%FE_EPSTOL )
-    nsub = min( max( int(norm_voigt_strain(dD,ntens)/max_size), 1 ), ctrl%MAX_NSUB )
+    if ( norm_voigt_strain(dD,ntens)/max_size > real(ctrl%MAX_NSUB,kind=rk) ) then
+      failed = .true.
+      nsub = ctrl%MAX_NSUB
+    else
+      nsub = max( int(norm_voigt_strain(dD,ntens)/max_size), 1 )
+    end if
     
     dD_sub = dD/real(nsub,kind=rk)
     dt = dtime/real(nsub,kind=rk)
 
     ! Unit strain rate
-    dD_unit = unit_voigt_strain(dD_sub,ntens)
+    dD_unit = strain_direction(dD_sub,ntens)
 
     subincrement_loop: do isub = 1, nsub
 
@@ -385,11 +435,16 @@ module material_hypoplasticity_isa_igs_gis_
   !>* 05.01.2023, J. Machacek - Initial version
   !>* 14.08.2025, J. Machacek - Add IGS model, add IS aware max. subincrement size
   !>* 07.01.2025, J. Machacek - update_IGS/ISA/GIS now return stress increments directly
+  !>* 02.09.2026, J. Machacek - Re-seed the stage states from the accepted state, scale-invariant relative error measure with an intergranular-strain safety net, 
+  !>                            averaged substep tangent instead of the Richardson extrapolation of the operator
+  !>* 22.12.2026, J. Machacek - Keep the strain direction of very small subincrements
+  !>* 22.12.2026, J. Machacek - Implicit ISA update: a jump of the intergranular strain at a singular state does not
+  !>                            request a cutback, use the smallest subincrement before giving up
   !
-  subroutine euler_richards(T,dT_dD,dD,dtime,ntens,sv,mat,ctrl)
+  subroutine euler_richards(T,dT_dD,dD,dtime,ntens,sv,mat,ctrl,failed)
     use precision_, only: rk, ik
-    use compatibility_numgeo_, only: stress_voigt_to_tensor, roscoe_pq, macaulay, unit_voigt_strain, &
-                                     norm_voigt_strain, norm_voigt_stress, epsilon_
+    use compatibility_numgeo_, only: stress_voigt_to_tensor, roscoe_pq, macaulay, &
+                    unit_voigt_strain, norm_voigt_strain, norm_voigt_stress, epsilon_
     implicit none
   
     integer(ik), intent(in) :: ntens
@@ -400,6 +455,7 @@ module material_hypoplasticity_isa_igs_gis_
     type(material_properties_ty), intent(in) :: mat
     type(controls_ty), intent(in) :: ctrl
     type(variables_ty), intent(inout) :: sv
+    logical, intent(out) :: failed
     
     real(rk), dimension(ntens) :: T0, Tm, T1, T2, dT_sub, dT_sub_hyp
     real(rk), dimension(ntens) :: Thyp, Thyp1, Thyp2, Thypm
@@ -408,20 +464,23 @@ module material_hypoplasticity_isa_igs_gis_
     real(rk), dimension(ntens,ntens) :: tmp_nxn
     
     real(rk) :: dh, dh_min, dh_max, h, dt, tmp, phi_cut
-    integer(ik) :: iiter
+    integer(ik) :: iiter, nsteps
     integer(ik), parameter :: MAXITER = 25
+    real(rk), parameter :: HTOL = 1.0e-3_rk   ! tolerance for the intergranular strain error (in units of R)
   
     type(variables_ty) :: sv0, sv1, sv2, svm, sv00
   
     ! scaling factor for the next stepsize, evaluated based on the ratio between error and tolerance
     real(rk) :: s
-    real(rk) :: error
+    real(rk) :: error, error_T
   
     logical :: tension_cut
     logical :: success
+    logical :: forced
   
     ! initialize
-    success = .false.
+    success = .false. ; forced  = .false. ; failed  = .false.
+    nsteps  = 0
     dT_dD  = 0.0_rk
     
     ! Strain rate
@@ -436,6 +495,11 @@ module material_hypoplasticity_isa_igs_gis_
     h = 0.0_rk
   
     subincrement_loop: do while (h < 1.0_rk)
+
+      nsteps = nsteps + 1
+      if (nsteps > ctrl%MAX_NSUB) then
+        failed = .true. ; exit subincrement_loop
+      end if
   
       iteration_loop: do iiter = 1, MAXITER
   
@@ -443,7 +507,9 @@ module material_hypoplasticity_isa_igs_gis_
   
         dt = dh * dtime / 2.0_rk
         dD_sub = dh * dD / 2.0_rk
-        dD_unit = unit_voigt_strain(dD_sub,ntens)
+        dD_unit = strain_direction(dD_sub,ntens)
+
+        svm = sv0
         call update_hypoplasticity(mat,sv0,svm,T0,ntens)
         if (mat%ISmode == 'IGS') then
           call update_igs(mat,ctrl,svm,sv0,T0,dD_sub,dD_unit,dD_dt,ntens,dT_sub,dT_sub_hyp,dT_dD_subm)
@@ -460,7 +526,8 @@ module material_hypoplasticity_isa_igs_gis_
   
         dt = dh * dtime
         dD_sub = dh * dD
-        dD_unit = unit_voigt_strain(dD_sub,ntens)
+        dD_unit = strain_direction(dD_sub,ntens)
+        sv1 = sv0
         call update_hypoplasticity(mat,sv0,sv1,T0,ntens)
         if (mat%ISmode == 'IGS') then
           call update_igs(mat,ctrl,sv1,sv0,T0,dD_sub,dD_unit,dD_dt,ntens,dT_sub,dT_sub_hyp,dT_dD_sub1)
@@ -477,7 +544,8 @@ module material_hypoplasticity_isa_igs_gis_
         
         dt = dh * dtime / 2.0_rk
         dD_sub = dh * dD / 2.0_rk
-        dD_unit = unit_voigt_strain(dD_sub,ntens)
+        dD_unit = strain_direction(dD_sub,ntens)
+        sv2 = svm
         call update_hypoplasticity(mat,svm,sv2,Tm,ntens)
         if (mat%ISmode == 'IGS') then
           call update_igs(mat,ctrl,sv2,svm,Tm,dD_sub,dD_unit,dD_dt,ntens,dT_sub,dT_sub_hyp,dT_dD_sub2)
@@ -492,12 +560,23 @@ module material_hypoplasticity_isa_igs_gis_
         sv2%e = svm%e + sum(dD_sub(1:3)) * (1.0_rk+svm%e)
         call enforce_min_pressure(T2,ntens,ctrl,tension_cut)
         
-        error = norm_voigt_stress(T2-T1,ntens) / min(1.0_rk,2.0_rk*norm_voigt_stress(T0,ntens))
+        ! relative (scale-invariant) error measure:
+        error_T = norm_voigt_stress(T2-T1,ntens) / max( norm_voigt_stress(T2,ntens), norm_voigt_stress(T0,ntens), 1.0e-30_rk )
+        error = error_T
+  
+        if (mat%R > 0.0_rk) then
+          error = max( error, ctrl%ERRTOL/HTOL * norm_voigt_strain(sv2%h-sv1%h,ntens)/mat%R )
+        end if
+  
+        if (isnan(error)) then
+          failed = .true. ; exit subincrement_loop
+        end if
   
         if (error == 0.0_rk) s = 5.0_rk
         if (error > 0.0_rk) s = min(5.0_rk,0.9_rk*sqrt(ctrl%ERRTOL/error))
   
         if (error <= ctrl%ERRTOL .or. dh <= dh_min) then
+          forced  = (error > ctrl%ERRTOL)
           success = .true. ; exit iteration_loop
         end if
   
@@ -507,15 +586,41 @@ module material_hypoplasticity_isa_igs_gis_
       
       if ( .not. success ) then
         ! if error tolerance was not met, retry with half the increment size
-        dh = dh / 2.0_rk ; cycle
+        dh = dh / 2.0_rk
+        ! implicit ISA update: the error decides at the smallest size, see below
+        if (mat%ISmode == 'ISA' .and. ctrl%ISA_UPDATE == 1) dh = max(dh,dh_min)
+        if (dh < dh_min) then
+          failed = .true. ; exit subincrement_loop
+        end if
+        cycle
       end if
   
       ! update state
-      T = 2.0_rk * T2 - T1
-      if ( ctrl%proj_dev == 1 .or. ctrl%proj_dev == 2 ) Thyp = 2.0_rk * Thyp2 - Thyp1
-      dT_dD_sub = 2.0_rk * dT_dD_sub2 - dT_dD_sub1
+      if ( .not. forced ) then
+        ! regular acceptance: local Richardson extrapolation (2nd order accurate)
+        T = 2.0_rk * T2 - T1
+        if ( ctrl%proj_dev == 1 .or. ctrl%proj_dev == 2 ) Thyp = 2.0_rk * Thyp2 - Thyp1
+        sv = sv2 + sv2 - sv1
+      else
+        ! forced acceptance at dh = dh_min. 
+        ! Use the branch-consistent two-half-step chain and escalate to a cutback request for excessive error.
+        T = T2 ; sv = sv2
+        if ( ctrl%proj_dev == 1 .or. ctrl%proj_dev == 2 ) Thyp = Thyp2
+
+        ! The hardening rule of ISA can become singular if beta_hmax > 2. The intergranular strain then jumps
+        ! for any size of the subincrement, whereas the stress is continuous. The return mapping defines the state behind
+        ! the jump, a cutback would not remove it
+        if (mat%ISmode == 'ISA' .and. ctrl%ISA_UPDATE == 1) error = error_T
+
+        if (error > 100.0_rk*ctrl%ERRTOL) then
+          failed = .true. ; exit subincrement_loop
+        end if
+      end if
+
+      ! averaged substep tangent: the Richardson-extrapolated operator 2*K2 - K1 can turn
+      ! indefinite, the mean of the two half-step operators does not
+      dT_dD_sub = 0.5_rk * ( dT_dD_subm + dT_dD_sub2 )
       
-      sv = sv2 + sv2 - sv1
       call enforce_bounds(sv,mat,ntens)
       
       ! void ratio (explicit at end of current substep)
@@ -547,6 +652,7 @@ module material_hypoplasticity_isa_igs_gis_
     end do subincrement_loop
      
     if ( abs(h-1.0_rk) > 10.0_rk*epsilon_ ) then
+      failed = .true.
       write(*,*) 'Hypo-' // mat%ISmode // ', Euler richardson did not converge'
     end if
   
@@ -565,12 +671,13 @@ module material_hypoplasticity_isa_igs_gis_
   !
   !>### History
   !>* 13.07.2023, J. Machacek - Initial version
+  !>* 02.09.2026, J. Machacek - Guard tr(T) against a vanishing trace; reinstated the fd-consistency correction
   !
   subroutine update_hypoplasticity(mat,sv0,sv,T,ntens)
     use precision_, only: rk, ik
     use compatibility_numgeo_, only: unit_voigt_strain, unit_voigt_stress, norm_voigt_stress, norm_voigt_strain, &
-                                     voigt_double_contraction_strain, deviator => deviator_voigt, sq2, sq3,        &
-                                     stress_voigt_to_tensor, macaulay, I => Isym, delta => delta_3x3_voigt
+                    voigt_double_contraction_strain, deviator => deviator_voigt, sq2, sq3,        &
+                    stress_voigt_to_tensor, macaulay, I => Isym, delta => delta_3x3_voigt
     implicit none
     
     type(material_properties_ty), intent(in) :: mat
@@ -597,6 +704,7 @@ module material_hypoplasticity_isa_igs_gis_
 
     ! normalized T
     trT = sum(T(1:3))
+    if (trT > -1.0e-10_rk) trT = -1.0e-10_rk
     T_hat = T / trT
     devT_hat = T_hat - delta(1:ntens)/3.0_rk
 
@@ -630,12 +738,12 @@ module material_hypoplasticity_isa_igs_gis_
     sv%fe0 = (ec/e)**mat%beta
     sv%fd0 = ((e-ed)/(ec-ed))**mat%alpha
     
-    ! correct fd to be consistent with the lower bound. Taken from umat Niemunis
-    ! if (sv%fd0 < 1.0_rk) then
-    !   mtd = -ed/mat%hs * mat%n * (trT/mat%hs)**(mat%n-1.0_rk)
-    !   fdq = -( sq3*(1.0_rk+e) + mtd*sv%fb*sv%fe0*sq3*(3.0_rk+mat%a*mat%a) ) / (mtd*3.0_rk*sv%fb*sv%fe0*mat%a)
-    !   sv%fd0  = sv%fd0 + (1.0_rk-sv%fd0)**4.0_rk * fdq
-    ! end if
+    ! correct fd to be consistent with the lower bound. Taken from umat Niemunis.
+    if (sv%fd0 < 1.0_rk) then
+      mtd = -ed/mat%hs * mat%n * (-trT/mat%hs)**(mat%n-1.0_rk)
+      fdq = -( sq3*(1.0_rk+e) + mtd*sv%fb*sv%fe0*sq3*(3.0_rk+mat%a*mat%a) ) / (mtd*3.0_rk*sv%fb*sv%fe0*mat%a)
+      sv%fd0  = sv%fd0 + (1.0_rk-sv%fd0)**4.0_rk * fdq
+    end if
     
     !
     ! Effect of ISA
@@ -668,11 +776,13 @@ module material_hypoplasticity_isa_igs_gis_
   !>### History
   !>* 13.07.2023, J. Machacek - Initial version
   !>* 07.01.2025, J. Machacek - Now return stress increments directly
+  !>* 02.09.2026, J. Machacek - Yield-surface normal N is now defined in the elastic branch
+  !>* 22.12.2026, J. Machacek - Optional implicit return mapping
   !
   subroutine update_isa(mat,ctrl,sv,sv0,T,dD,dD_unit,dD_dt,dtime,ntens,dT,dT_hyp,dT_dD)
     use precision_, only: rk, ik
     use compatibility_numgeo_, only: unit_voigt_strain, norm_voigt_strain, voigt_double_contraction_strain, &
-                                     stress_voigt_to_tensor, macaulay, roscoe_pq
+                    stress_voigt_to_tensor, macaulay, roscoe_pq
     implicit none
     
     type(material_properties_ty), intent(in) :: mat
@@ -694,6 +804,8 @@ module material_hypoplasticity_isa_igs_gis_
     real(rk), dimension(ntens) :: h_unit  ! intergranular strain h
     real(rk), dimension(ntens) :: c_max   
     real(rk), dimension(ntens) :: c_bar
+    real(rk), dimension(ntens) :: dD_rate ! strain rate used for the consistency parameter
+    real(rk) :: dtime_eff                 ! time increment used for the consistency parameter
     real(rk) :: dD_norm
     real(rk) :: Ftrial
     real(rk) :: rho
@@ -704,6 +816,7 @@ module material_hypoplasticity_isa_igs_gis_
     real(rk) :: p, q
     real(rk) :: yh
     real(rk) :: fh
+    real(rk) :: w_el                      ! elastic fraction of the subincrement
     
     ! temporary variables
     real(rk), dimension(ntens,ntens) :: NxN
@@ -718,6 +831,14 @@ module material_hypoplasticity_isa_igs_gis_
     call roscoe_pq(stress_voigt_to_tensor(T,ntens),p,q)
     
     dD_norm = norm_voigt_strain(dD,ntens)
+    
+    ! rate independence: the plastic update only depends on the product dgamma_dt*dtime = N:dD/(1+..).
+    ! For a vanishing time increment (dD_dt = 0) a unit pseudo time is used, otherwise the plastic
+    ! update would be switched off and h could leave the yield surface unbounded
+    dD_rate = dD_dt ; dtime_eff = dtime
+    if (dtime == 0.0_rk) then
+      dD_rate = dD ; dtime_eff = 1.0_rk
+    end if
     
     !
     ! ISA
@@ -737,65 +858,81 @@ module material_hypoplasticity_isa_igs_gis_
       rho = 0.0_rk
       dT_dD = mat%mR * sv%L
       yh = 0.0_rk
+      
+      N = unit_voigt_strain((h-sv0%c),ntens)
+      tmp_nx1(:,1) = sv%N
+      tmp_1xn(1,:) = N
+      tmp_1xn(1,4:ntens) = tmp_1xn(1,4:ntens)/2.0_rk ! stress-type
+      NxN = matmul(tmp_nx1,tmp_1xn)
     
     else 
       !
       ! Plastic
       !
     
-      ! Normal to the yield surface N
-      N = unit_voigt_strain((h-sv%c),ntens)
+      w_el = 0.0_rk
+
+      if (ctrl%ISA_UPDATE == 1) then
+
+        call isa_return_mapping(mat%R,mat%beta_h0,mat%beta_hmax,sv0%h,sv0%c,dD,dD_unit,sv0%fz,ntens,sv%h,sv%c,N,w_el)
+
+      else
+
+        ! Normal to the yield surface N
+        N = unit_voigt_strain((h-sv%c),ntens)
       
-      ! check
-      tmp_n = mat%R*N - sv0%h
-      if (norm_voigt_strain(tmp_n,ntens) == 0.0_rk) tmp_n = N
+        ! check
+        tmp_n = mat%R*N - sv0%h
+        if (norm_voigt_strain(tmp_n,ntens) == 0.0_rk) tmp_n = N
     
-      tmp_n = unit_voigt_strain(tmp_n,ntens)
-      h_unit = unit_voigt_strain(sv%h,ntens)
-      fh = abs(voigt_double_contraction_strain(tmp_n,h_unit,ntens))
+        tmp_n = unit_voigt_strain(tmp_n,ntens)
+        h_unit = unit_voigt_strain(sv%h,ntens)
+        fh = abs(voigt_double_contraction_strain(tmp_n,h_unit,ntens))
       
-      ! Eq. (33) in [1]
-      betaR = mat%beta_hmax + (mat%beta_h0-mat%beta_hmax) * (1.0_rk-sv0%fz) * fh
+        ! Eq. (33) in [1]
+        betaR = mat%beta_hmax + (mat%beta_h0-mat%beta_hmax) * (1.0_rk-sv0%fz) * fh
     
-      ! Projection of back-intergranular strain c_max
-      c_max = mat%R / 2.0_rk * dD_unit
+        ! Projection of back-intergranular strain c_max
+        c_max = mat%R / 2.0_rk * dD_unit
     
-      ! Hardening function back-intergranular strain
-      c_bar = (c_max-sv0%c)/mat%R * betaR
+        ! Hardening function back-intergranular strain
+        c_bar = (c_max-sv0%c)/mat%R * betaR
     
-      ! Consistency parameter
-      dgamma_dt = voigt_double_contraction_strain(N,dD_dt,ntens)
-      tmp = voigt_double_contraction_strain(c_bar,N,ntens)
-      dgamma_dt = dgamma_dt / (1.0_rk+tmp)
+        ! Consistency parameter
+        dgamma_dt = voigt_double_contraction_strain(N,dD_rate,ntens)
+        tmp = voigt_double_contraction_strain(c_bar,N,ntens)
+        dgamma_dt = dgamma_dt / (1.0_rk+tmp)
     
-      ! UPDATE back intergranular strain
-      sv%c = sv0%c + betaR/mat%R * (c_max-sv0%c) * dgamma_dt*dtime / (1.0_rk+betaR/mat%R*dgamma_dt*dtime)
+        ! UPDATE back intergranular strain
+        sv%c = sv0%c + betaR/mat%R * (c_max-sv0%c) * dgamma_dt*dtime_eff / (1.0_rk+betaR/mat%R*dgamma_dt*dtime_eff)
     
-      ! UPDATE intergranular strain
-      tmp = dgamma_dt*dtime/(mat%R/2.0_rk)
-      sv%h = sv0%h + (dD-tmp*(sv0%h-sv%c)) / (1.0_rk+tmp)
+        ! UPDATE intergranular strain
+        tmp = dgamma_dt*dtime_eff/(mat%R/2.0_rk)
+        sv%h = sv0%h + (dD-tmp*(sv0%h-sv%c)) / (1.0_rk+tmp)
     
-      ! Normal to the yield surface N
-      N = unit_voigt_strain((sv%h-sv%c),ntens)
+        ! Normal to the yield surface N
+        N = unit_voigt_strain((sv%h-sv%c),ntens)
     
-      ! Back intergranular strain
-      if (dgamma_dt /= 0.0_rk) sv%c = sv%h - mat%R/2.0_rk*N
+        ! Back intergranular strain
+        if (dgamma_dt /= 0.0_rk) sv%c = sv%h - mat%R/2.0_rk*N
     
-      ! Some checks
-      check1 = norm_voigt_strain(sv%c,ntens) - mat%R/2.0_rk
-      check2 = voigt_double_contraction_strain(sv%c,dD_unit,ntens) - mat%R/2.0_rk
-      check3 = norm_voigt_strain(sv%h,ntens) / mat%R
+        ! Some checks
+        check1 = norm_voigt_strain(sv%c,ntens) - mat%R/2.0_rk
+        check2 = voigt_double_contraction_strain(sv%c,dD_unit,ntens) - mat%R/2.0_rk
+        check3 = norm_voigt_strain(sv%h,ntens) / mat%R
     
-      ! Correction
-      if ((dtime /= 0.0_rk) .and. (dgamma_dt /= 0.0_rk)) then
-        if ( (check1 >= ISA_YTOL) .or. (check2 >= ISA_YTOL) .or. (check3 >= (1.0_rk+ISA_YTOL)) ) then
-          sv%c = mat%R/2.0_rk * unit_voigt_strain(sv%c,ntens)
-          N = unit_voigt_strain((sv%h-sv%c),ntens)
-          sv%h = sv%c + mat%R/2.0_rk*N
+        ! Correction
+        if (dgamma_dt /= 0.0_rk) then
+          if ( (check1 >= ISA_YTOL) .or. (check2 >= ISA_YTOL) .or. (check3 >= (1.0_rk+ISA_YTOL)) ) then
+            sv%c = mat%R/2.0_rk * unit_voigt_strain(sv%c,ntens)
+            N = unit_voigt_strain((sv%h-sv%c),ntens)
+            sv%h = sv%c + mat%R/2.0_rk*N
+          end if
         end if
-      end if
     
-      N = unit_voigt_strain((sv%h-sv%c),ntens)
+        N = unit_voigt_strain((sv%h-sv%c),ntens)
+
+      end if
       
       ! Projected intergranular strain
       rho = 1.0_rk - norm_voigt_strain((mat%R*N-sv%h),ntens)/(2.0_rk*mat%R)
@@ -813,6 +950,12 @@ module material_hypoplasticity_isa_igs_gis_
       NxN = matmul(tmp_nx1,tmp_1xn)
       
       dT_dD = (mat%mR+(1.0_rk-mat%mR)*yh) * (sv%L+(rho**chi)*NxN)
+
+      ! Elastic response up to the yield surface (w_el = 0 for the explicit update)
+      if (w_el > 0.0_rk) then
+        dT_dD = w_el*mat%mR*sv%L + (1.0_rk-w_el)*dT_dD
+        yh = (1.0_rk-w_el)*yh
+      end if
     
     end if
     
@@ -848,6 +991,196 @@ module material_hypoplasticity_isa_igs_gis_
   
   !=~~=~~=~~=~~=~~=~~=~~=~~=~~=~~=~~=~~=~~=~~=~~=~~=~~=~~=~~=~~=~~=~~=~~=~~=~~=~~=~~=~~=~~=~~=~~=~~=~~=~
   !
+  !> author: Jan Machacek, jan-machacek@outlook.com
+  !> date: 22.12.2026
+  !
+  !> Implicit return mapping of the ISA model: integrates the evolution equations of the intergranular strain h
+  !> and the back-intergranular strain c with a backward Euler step
+  !>
+  !>   h = h0 + dD - dgamma*N ,  c = (c0+a*cb)/(1+a) ,  a = beta*dgamma/R ,  N = (h-c)/||h-c|| ,  ||h-c|| = R/2
+  !>
+  !> where the hardening parameter beta is evaluated for the updated state. With db = R*N-h = R/2*N-c, eq. (33) of [3] is
+  !>
+  !>   fh = |db:h|/(||db||*||h||) = |(R/2)**2-||c||**2| / (||R/2*N-c||*||R/2*N+c||)
+  !>
+  !> All tensors enter by their scalar products only, normalised with R/2, which leaves one scalar equation for a.
+  !> The smallest root is the one connected to the initial state. It is bracketed from below, starting from the
+  !> lower bound given by beta >= beta_h0, and then refined by bisection and secant steps.
+  !> c is a convex combination of c0 and cb, hence ||c|| <= R/2 and ||h|| <= R hold without a correction.
+  !
+  !>### History
+  !>* 22.12.2026, J. Machacek - Initial version
+  !
+  subroutine isa_return_mapping(R,beta_h0,beta_hmax,h0,c0,dD,dD_unit,fz,ntens,h,c,N,w_el)
+    use precision_, only: rk, ik
+    use compatibility_numgeo_, only: voigt_double_contraction_strain
+    implicit none
+
+    real(rk), intent(in) :: R                          ! size of the elastic range
+    real(rk), intent(in) :: beta_h0, beta_hmax         ! limits of the hardening parameter
+    integer(ik), intent(in) :: ntens
+    real(rk), dimension(ntens), intent(in) :: h0       ! intergranular strain at the beginning of the subincrement
+    real(rk), dimension(ntens), intent(in) :: c0       ! back-intergranular strain at the beginning of the subincrement
+    real(rk), dimension(ntens), intent(in) :: dD       ! strain subincrement
+    real(rk), dimension(ntens), intent(in) :: dD_unit  ! direction of the strain subincrement
+    real(rk), intent(in) :: fz
+    real(rk), dimension(ntens), intent(out) :: h       ! updated intergranular strain
+    real(rk), dimension(ntens), intent(out) :: c       ! updated back-intergranular strain
+    real(rk), dimension(ntens), intent(out) :: N       ! normal to the yield surface at the end of the subincrement
+    real(rk), intent(out) :: w_el                      ! elastic fraction of the subincrement
+
+    integer(ik), parameter :: MAXITER = 10000
+    real(rk), parameter :: TOL = 1.0e-12_rk
+
+    real(rk), dimension(ntens) :: x0, xi, cn, m
+    real(rk), dimension(6) :: s
+    real(rk) :: half, a, a_low, a_high, f, f_low, f_high, ratio, t, dd2, xd
+    integer(ik) :: iter
+
+    half = R/2.0_rk
+
+    x0 = (h0-c0)/half               ! relative intergranular strain at the beginning of the subincrement
+    xi = x0 + dD/half               ! trial state
+    cn = c0/half
+    m  = dD_unit - cn               ! cb-c0, with cb = R/2*dD_unit
+
+    ! Elastic fraction: ||x0+w_el*dD|| = 1
+    dd2 = voigt_double_contraction_strain(dD/half,dD/half,ntens)
+    xd  = voigt_double_contraction_strain(x0,dD/half,ntens)
+    w_el = 0.0_rk
+    if (dd2 > 0.0_rk) then
+      w_el = 1.0_rk - min( voigt_double_contraction_strain(x0,x0,ntens) , 1.0_rk )
+      w_el = ( -xd + sqrt(xd**2+dd2*w_el) ) / dd2
+      w_el = max( 0.0_rk , min(w_el,1.0_rk) )
+    end if
+
+    s(1) = voigt_double_contraction_strain(xi,xi,ntens)
+    s(2) = voigt_double_contraction_strain(xi,m,ntens)
+    s(3) = voigt_double_contraction_strain(m,m,ntens)
+    s(4) = voigt_double_contraction_strain(cn,cn,ntens)
+    s(5) = voigt_double_contraction_strain(cn,m,ntens)
+    s(6) = voigt_double_contraction_strain(xi,cn,ntens)
+
+    a = 0.0_rk
+    a_low = 0.0_rk ; f_low = sqrt(s(1)) - 1.0_rk
+
+    if (f_low > 0.0_rk) then
+
+      ! Bracket the smallest root. ratio = beta*(||xi-t*m||-1)/(2*a) is larger than one below the root
+      a = f_low / ( 2.0_rk + 2.0_rk/max(min(beta_h0,beta_hmax),1.0e-3_rk) )
+      do iter = 1, MAXITER      ! limited because of NaN in the initial state
+        call isa_yield_condition(a,fz,beta_h0,beta_hmax,s,f,ratio)
+        if (f <= 0.0_rk) exit
+        a_low = a ; f_low = f
+        a = a * min( max(sqrt(ratio),1.02_rk) , 1.3_rk )
+      end do
+      a_high = a ; f_high = f
+
+      ! Refine
+      do while (a_high-a_low > TOL*a_high)
+        a = a_low + (a_high-a_low) * min( max( f_low/(f_low-f_high) , 0.01_rk ) , 0.99_rk )
+        call isa_yield_condition(a,fz,beta_h0,beta_hmax,s,f,ratio)
+        if (f > 0.0_rk) then
+          a_low = a ; f_low = f
+        else
+          a_high = a ; f_high = f
+        end if
+        a = 0.5_rk*(a_low+a_high)
+        call isa_yield_condition(a,fz,beta_h0,beta_hmax,s,f,ratio)
+        if (f > 0.0_rk) then
+          a_low = a ; f_low = f
+        else
+          a_high = a ; f_high = f
+        end if
+      end do
+      a = a_high
+
+    end if
+
+    t = a/(1.0_rk+a)
+    c = half * (cn+t*m)
+    N = xi - t*m
+    N = N / sqrt(voigt_double_contraction_strain(N,N,ntens))
+    h = c + half*N
+
+  end subroutine isa_return_mapping
+
+
+  !=~~=~~=~~=~~=~~=~~=~~=~~=~~=~~=~~=~~=~~=~~=~~=~~=~~=~~=~~=~~=~~=~~=~~=~~=~~=~~=~~=~~=~~=~~=~~=~~=~~=~
+  !
+  !> author: Jan Machacek, jan-machacek@outlook.com
+  !> date: 22.12.2026
+  !
+  !> Yield condition f = ||xi-a/(1+a)*m|| - 1 - 2*a/beta of the ISA model as a function of a = beta*dgamma/R,
+  !> with the hardening parameter beta, eq. (33) in [3], evaluated for the same state
+  !
+  !>### History
+  !>* 22.12.2026, J. Machacek - Initial version
+  !
+  pure subroutine isa_yield_condition(a,fz,beta_h0,beta_hmax,s,f,ratio)
+    use precision_, only: rk
+    implicit none
+
+    real(rk), intent(in) :: a
+    real(rk), intent(in) :: fz
+    real(rk), intent(in) :: beta_h0, beta_hmax
+    real(rk), dimension(6), intent(in) :: s   ! xi:xi, xi:m, m:m, c0:c0, c0:m, xi:c0 (normalised with R/2)
+    real(rk), intent(out) :: f
+    real(rk), intent(out) :: ratio            ! plastic increment required by the state / plastic increment given by a
+
+    real(rk) :: t, xnorm, cc, Nc, fh, beta, denominator
+
+    t = a/(1.0_rk+a)
+    xnorm = sqrt( max( s(1)-2.0_rk*t*s(2)+t*t*s(3) , tiny(1.0_rk) ) )
+
+    ! c:c and N:c
+    cc = s(4) + 2.0_rk*t*s(5) + t*t*s(3)
+    Nc = ( s(6) + t*(s(2)-s(5)) - t*t*s(3) ) / xnorm
+
+    ! ||N-c||*||N+c||
+    denominator = sqrt( max( (1.0_rk+cc)**2-4.0_rk*Nc**2 , 0.0_rk ) )
+
+    fh = 1.0_rk     ! db parallel to h
+    if (denominator > epsilon(1.0_rk)) fh = min( abs(1.0_rk-cc)/denominator , 1.0_rk )
+
+    beta = beta_hmax + (beta_h0-beta_hmax) * (1.0_rk-fz) * fh
+
+    f = xnorm - 1.0_rk - 2.0_rk*a/beta
+    ratio = beta*(xnorm-1.0_rk)/(2.0_rk*a)
+
+  end subroutine isa_yield_condition
+
+
+  !=~~=~~=~~=~~=~~=~~=~~=~~=~~=~~=~~=~~=~~=~~=~~=~~=~~=~~=~~=~~=~~=~~=~~=~~=~~=~~=~~=~~=~~=~~=~~=~~=~~=~
+  !
+  !> author: Jan Machacek, jan-machacek@outlook.com
+  !> date: 22.12.2026
+  !
+  !> Direction of the strain subincrement. unit_voigt_strain returns zero for norms below 1e-10, which would treat
+  !> the subincrements of very small strain increments as elastic (ISA) or as loading (IGS, GIS)
+  !
+  !>### History
+  !>* 22.12.2026, J. Machacek - Initial version
+  !
+  pure function strain_direction(dD,ntens) result(dD_unit)
+    use precision_, only: rk, ik
+    use compatibility_numgeo_, only: norm_voigt_strain
+    implicit none
+
+    integer(ik), intent(in) :: ntens
+    real(rk), dimension(ntens), intent(in) :: dD
+    real(rk), dimension(ntens) :: dD_unit
+    real(rk) :: dD_norm
+
+    dD_unit = 0.0_rk
+    dD_norm = norm_voigt_strain(dD,ntens)
+    if (dD_norm > 0.0_rk) dD_unit = dD / dD_norm
+
+  end function strain_direction
+
+
+  !=~~=~~=~~=~~=~~=~~=~~=~~=~~=~~=~~=~~=~~=~~=~~=~~=~~=~~=~~=~~=~~=~~=~~=~~=~~=~~=~~=~~=~~=~~=~~=~~=~~=~
+  !
   !> author: Jan Machacek
   !> date: 12.08.2025
   !
@@ -856,6 +1189,7 @@ module material_hypoplasticity_isa_igs_gis_
   !>### History
   !>* 12.08.2025, J. Machacek - Initial version
   !>* 07.01.2025, J. Machacek - Now return stress increments directly
+  !>* 02.09.2026, J. Machacek - Initialise dT_hyp unconditionally
   !
   subroutine update_igs(mat,ctrl,sv,sv0,T,dD,dD_unit,dD_dt,ntens,dT,dT_hyp,dT_dD)
     use precision_, only: rk, ik
@@ -890,6 +1224,8 @@ module material_hypoplasticity_isa_igs_gis_
     
     Isym_strain_stress = Isym(1:ntens,1:ntens)
     Isym_strain_stress(4:ntens,1:ntens) = 2.0_rk * Isym(4:ntens,1:ntens)
+    
+    dT = 0.0_rk ; dT_hyp = 0.0_rk
     
     ! tolerance for correction
     ISA_YTOL = -ctrl%ISA_YTOL * mat%R
@@ -978,6 +1314,7 @@ module material_hypoplasticity_isa_igs_gis_
   !>### History
   !>* 14.10.2025, J. Machacek and L. Mugele - Initial version
   !>* 07.01.2025, J. Machacek - Now return stress increments directly
+  !>* 02.09.2026, J. Machacek - Guard tr(T) against a vanishing trace
   !
   subroutine update_gis(mat,ctrl,sv,sv0,T,dD,dD_unit,ntens,dT,dT_hyp,dT_dD)
     use precision_, only: rk, ik
@@ -1020,6 +1357,7 @@ module material_hypoplasticity_isa_igs_gis_
     Isym_strain_stress(4:ntens,1:ntens) = 2.0_rk * Isym(4:ntens,1:ntens)
     
     trT = sum(T(1:3))
+    if (trT > -1.0e-10_rk) trT = -1.0e-10_rk
     
     ! tolerance for correction
     ISA_YTOL = -ctrl%ISA_YTOL * mat%R
@@ -1219,6 +1557,7 @@ module material_hypoplasticity_isa_igs_gis_
   !>* 21.05.2025, J. Machacek - Initial version
   !>* 06.06.2025, J. Machacek - Added control for isotropic stress projection
   !>* 16.10.2025, J. Machacek - Added GIS support
+  !>* 22.12.2026, J. Machacek - Added control for the ISA update
   !
   subroutine controls_collect_properties(self,props,nprops)
     use precision_, only: rk
@@ -1236,14 +1575,19 @@ module material_hypoplasticity_isa_igs_gis_
     self%Kw = props(5)                        ! bulk modulus of water for locally undrained conditions
     self%INTEGRATOR = int(props(6), kind=ik)  ! INTEGRATOR, 1 = Forward Euler, 2 = Euler Richardson
     
-    ! MN projection: 0 = inactive, 1 = based on pure hypo pseudostress, 2 = based on isa (mr=1,rho=1) pseudostress
-    self%proj_dev = int(props(4), kind=ik)
-    if ( self%proj_dev > 5 ) then
-      ! project on MN defined by user-define phi_cut
-      self%phi_cut = self%proj_dev / 180.0_rk * pi
+    ! Values below 5 select a projection mode; values >= 5 specify a fixed angle in degrees.
+    ! MN modes: 0 = inactive, 1/2 = pseudostress with different strength floors, 5 = fixed angle.
+    if (props(4) < 5.0_rk) then
+      self%proj_dev = int(props(4), kind=ik)
+    else
+      self%proj_dev = 5_ik
+      self%phi_cut = props(4) / 180.0_rk * pi
     end if
        
     self%proj_iso = int(props(7), kind=ik) ! isotropic stress projection
+
+    ! only available for ISA
+    if (nprops >= 8) self%ISA_UPDATE = int(props(8), kind=ik) ! 0 = explicit, 1 = implicit return mapping
 
   end subroutine controls_collect_properties
 
@@ -1260,6 +1604,7 @@ module material_hypoplasticity_isa_igs_gis_
   !>* 13.07.2023, J. Machacek - Added deallocation to prevent memory leaks
   !>* 05.06.2025, M. Tafili - Added isotropic stress projection
   !>* 16.10.2025, J. Machacek - Added GIS support
+  !>* 02.09.2026, J. Machacek - Initialise the derived (non-persistent) components
   !
   subroutine state_variables_collect(self,matvar,nmatvar,ntens,ISmode)
     use precision_, only: rk
@@ -1292,6 +1637,10 @@ module material_hypoplasticity_isa_igs_gis_
     
     allocate(self%N(ntens))       ; self%N = 0.0_rk
     allocate(self%L(ntens,ntens)) ; self%L = 0.0_rk
+    
+    self%Fm = 0.0_rk ; self%fb = 0.0_rk ; self%fd = 0.0_rk ; self%fd0 = 0.0_rk
+    self%fe = 0.0_rk ; self%fe0 = 0.0_rk ; self%fs = 0.0_rk ; self%rho = 0.0_rk
+    self%phi_mob = 0.0_rk ; self%omega = 0.0_rk ; self%S = 0.0_rk ; self%iproj = 0_ik
     
     self%Dr = matvar(43) ! relative density
     
@@ -1358,6 +1707,7 @@ module material_hypoplasticity_isa_igs_gis_
   !>### History
   !>* 13.06.2025, J. Machacek - Initial version
   !>* 16.10.2025, J. Machacek - Added GIS support
+  !>* 02.09.2026, J. Machacek - Added Dr
   !
   elemental function state_variables_add(sv1, sv2) result(sv)
     implicit none
@@ -1377,6 +1727,7 @@ module material_hypoplasticity_isa_igs_gis_
     sv%rho = sv1%rho + sv2%rho
     sv%eB0 = sv1%eB0 + sv2%eB0
     sv%pB = sv1%pB + sv2%pB
+    sv%Dr = sv1%Dr + sv2%Dr
     sv%h = sv1%h + sv2%h
     sv%c = sv1%c + sv2%c
     sv%z = sv1%z + sv2%z
@@ -1397,6 +1748,7 @@ module material_hypoplasticity_isa_igs_gis_
   !>### History
   !>* 13.06.2025, J. Machacek - Initial version
   !>* 16.10.2025, J. Machacek - Added GIS support
+  !>* 02.09.2026, J. Machacek - Added Dr
   !
   elemental function state_variables_substract(sv1, sv2) result(sv)
     implicit none
@@ -1416,6 +1768,7 @@ module material_hypoplasticity_isa_igs_gis_
     sv%rho = sv1%rho - sv2%rho
     sv%eB0 = sv1%eB0 - sv2%eB0
     sv%pB = sv1%pB - sv2%pB
+    sv%Dr = sv1%Dr - sv2%Dr
     sv%h = sv1%h - sv2%h
     sv%c = sv1%c - sv2%c
     sv%z = sv1%z - sv2%z
@@ -1563,11 +1916,11 @@ module material_hypoplasticity_isa_igs_gis_
   !
   !> 1) MIN: Enforce a minimum mean effective stress (pressure) and update the stres tensor T and mean effecitve stress p accordingly
   !
-  !> 2) ISO: Radially projects a stress state that lies outside the Matsuoka–Nakai (MN) failure surface 
-  !>    back onto the surface, keeping the mean effective stress p constant
+  !> 2) ISO: Radially scales a stress state that exceeds the affine Bauer pressure bound
+  !>    back to pB, preserving the stress ratio q/p
   !
-  !> 3) DEV: Isotropically projects a stress state that lies outside an affine Bauer compression curve
-  !>    back onto the curve, keeping the deviatoric stress q constant
+  !> 3) DEV: Radially projects a stress state outside the Matsuoka–Nakai (MN) failure surface
+  !>    back onto the surface within the deviatoric plane, keeping the mean effective stress p constant
   !
   !> The subroutine tracks active projections using the integer sv%iproj:
   !> iproj = 0 --> no projection
@@ -1602,8 +1955,7 @@ module material_hypoplasticity_isa_igs_gis_
     real(rk) :: p, p0
     
     ! for affine Bauer projection
-    real(rk) :: dpB, fei, fdi, fb, fd, fe, ei, ec, ed, e0
-    real(rk), dimension(ntens) :: Tnew
+    real(rk) :: dpB, deB, fei, fdi, fb, fd, fe, ei, ec, ed, e0
     
     ! for MN projection
     real(rk) :: phi, phi_min
@@ -1635,36 +1987,37 @@ module material_hypoplasticity_isa_igs_gis_
     
     if (ctrl%proj_iso == 1) then
     
-      ! void ratio at the beginning of the subincrement (sv%e was updated before calling this subroutine)
-      e0 = sv%e - de
-      
-      ei = mat%ei0*exp(-(3.0_rk*sv%pB/mat%hs)**mat%n)
-      ec = mat%ec0*exp(-(3.0_rk*sv%pB/mat%hs)**mat%n)
-      ed = mat%ed0*exp(-(3.0_rk*sv%pB/mat%hs)**mat%n)
-      
-      if (e0 < ed) e0 = ed
-      
-      dpB = 0.0_rk
-      fei = ( mat%ec0 / mat%ei0 )**mat%beta
-      fdi = ( (mat%ei0-mat%ed0) / (mat%ec0-mat%ed0) )**mat%alpha
-      fe = ( ec / e0 )**mat%beta
-      fd = ( (e0-ed) / (ec-ed) )**mat%alpha
-      fb = (1.0_rk/fei) * (3.0_rk*sv%pB/mat%hs)**(1.0_rk-mat%n) * ( (3.0_rk+3.0_rk*ei)*mat%hs / (3.0_rk*mat%n*ei) ) &
-          * ( 3.0_rk + mat%a**2 - mat%a*sq3*fdi )**(-1.0_rk)
-      
-      dpB = - ( fb * fe * ( 3.0_rk + mat%a**2 - fd*mat%a*sq3 ) / (3.0_rk+3.0_rk*e0) ) * de
-      
-      if (sv%e <= sv%eB0 .and. de <= 0.0_rk) then
+      ! Keep the pressure bound compatible with the minimum-pressure projection,
+      ! including unloading, before evaluating fractional powers of pB.
+      sv%pB = max(sv%pB,ctrl%pmin)
+
+      if (sv%e < sv%eB0 .and. de < 0.0_rk) then
+        ! Only compression beyond the historical minimum void ratio hardens the bound.
+        ! A reloading subincrement may straddle that minimum.
+        e0 = min(sv%e-de,sv%eB0)
+        deB = sv%e-e0
+
+        ei = mat%ei0*exp(-(3.0_rk*sv%pB/mat%hs)**mat%n)
+        ec = mat%ec0*exp(-(3.0_rk*sv%pB/mat%hs)**mat%n)
+        ed = mat%ed0*exp(-(3.0_rk*sv%pB/mat%hs)**mat%n)
+
+        if (e0 < ed) e0 = ed
+
+        fei = ( mat%ec0 / mat%ei0 )**mat%beta
+        fdi = ( (mat%ei0-mat%ed0) / (mat%ec0-mat%ed0) )**mat%alpha
+        fe = ( ec / e0 )**mat%beta
+        fd = ( (e0-ed) / (ec-ed) )**mat%alpha
+        fb = (1.0_rk/fei) * (3.0_rk*sv%pB/mat%hs)**(1.0_rk-mat%n) * ( (3.0_rk+3.0_rk*ei)*mat%hs / (3.0_rk*mat%n*ei) ) &
+            * ( 3.0_rk + mat%a**2 - mat%a*sq3*fdi )**(-1.0_rk)
+
+        dpB = - ( fb * fe * ( 3.0_rk + mat%a**2 - fd*mat%a*sq3 ) / (3.0_rk+3.0_rk*e0) ) * deB
         sv%pB = max( sv%pB + dpB ,ctrl%pmin )
         sv%eB0 = sv%e
       end if
-      
-      !sv%pB = mat%hs*(-log(sv%e/sv%eB0))**(1.0_rk/mat%n)/3.0_rk
 
       if (p > sv%pB) then
-        Tnew(1:3) = sv%pB + sv%pB/p * (T(1:3) - p)
-        Tnew(4:ntens) = sv%pB/p * T(4:ntens)
-        T = Tnew
+        ! Radial scaling preserves q/p and the principal stress directions.
+        T = (sv%pB/p) * T
         sv%iproj = sv%iproj + 2
       end if
       
@@ -1705,7 +2058,10 @@ module material_hypoplasticity_isa_igs_gis_
       
       ! radial distance of the current point from the hydrostatic axis
       normZ = norm2(Z)                 ! current radius sqrt(J3) / p
-      
+
+      ! Hydrostatic states are inside the MN surface and have no radial direction.
+      if (normZ <= epsilon(1.0_rk)) return
+
       Z = Z / normZ
       detZ = det3x3(Z)                 ! direction-dependent J3 term
       
@@ -1808,6 +2164,7 @@ module material_hypoplasticity_isa_igs_gis_
   !
   !>### History
   !>* 20.02.2026, J. Machacek - Initial version
+  !>* 02.09.2026, J. Machacek - Added ISA back-intergranular strain bound ||c|| <= R/2
   !
   subroutine enforce_bounds(sv,mat,ntens)
     use precision_, only: rk
@@ -1827,6 +2184,13 @@ module material_hypoplasticity_isa_igs_gis_
     tmp = norm_voigt_strain(sv%h, ntens)
     if (tmp > mat%R .and. mat%R > 0.0_rk) then
       sv%h = sv%h * (mat%R / tmp)
+    end if
+    
+    ! 2b. Clamp the back-intergranular strain 'c' to radius 'R/2' (ISA): the Richardson
+    !     extrapolation of the state variables may violate the strict bound ||c|| <= R/2
+    if (mat%ISmode == 'ISA' .and. mat%R > 0.0_rk) then
+      tmp = norm_voigt_strain(sv%c, ntens)
+      if (tmp > mat%R/2.0_rk) sv%c = sv%c * (mat%R / (2.0_rk*tmp))
     end if
     
     ! 3. Clamp scalar monotonic variables
@@ -1852,6 +2216,7 @@ module material_hypoplasticity_isa_igs_gis_
   !
   !>### History
   !>* 17.03.2025, J. Machacek - Initial version
+  !>* 02.09.2026, J. Machacek - Added determinant safeguard (parity with material_hypoplasticity_)
   !
   subroutine regularize_tangent(C, ntens)
     use precision_, only: rk, ik
@@ -1909,6 +2274,69 @@ module material_hypoplasticity_isa_igs_gis_
       end do
     end if
     
+    ! 4. Determinant safeguard (parity with the corresponding check in material_hypoplasticity_)
+    reg_factor = (C(1,1) + C(2,2) + C(3,3)) / 30.0_rk
+    if (reg_factor <= 0.0_rk) reg_factor = 1.0e-3_rk * max(scale, 1.0_rk)
+    do i = 1, 100
+      if (det_lu(C,ntens) > 0.0_rk) exit
+      C(1,1) = C(1,1) + reg_factor
+      C(2,2) = C(2,2) + reg_factor
+      C(3,3) = C(3,3) + reg_factor
+      C(4,4) = C(4,4) + reg_factor / 2.0_rk
+      if (ntens == 6) then
+        C(5,5) = C(5,5) + reg_factor / 2.0_rk
+        C(6,6) = C(6,6) + reg_factor / 2.0_rk
+      end if
+    end do
+    
   end subroutine regularize_tangent
+
+
+  !=~~=~~=~~=~~=~~=~~=~~=~~=~~=~~=~~=~~=~~=~~=~~=~~=~~=~~=~~=~~=~~=~~=~~=~~=~~=~~=~~=~~=~~=~~=~~=~~=~~=~
+  !
+  !> author: Jan Machacek, jan-machacek@outlook.com
+  !> date: 02.09.2026
+  !
+  !> Determinant of a dense n x n matrix via LU factorisation with partial pivoting, O(n^3).
+  !
+  !>### History
+  !>* 02.09.2026, J. Machacek - Initial version
+  !
+  pure function det_lu(A, n) result(d)
+    use precision_, only: rk, ik
+    implicit none
+    
+    integer(ik), intent(in) :: n
+    real(rk), dimension(n,n), intent(in) :: A
+    real(rk) :: d
+    
+    real(rk), dimension(n,n) :: M
+    real(rk), dimension(n) :: row
+    real(rk) :: piv, f
+    integer(ik) :: i, j, k
+    
+    M = A ; d = 1.0_rk
+    do k = 1, n
+      ! partial pivoting
+      i = k
+      do j = k+1, n
+        if (abs(M(j,k)) > abs(M(i,k))) i = j
+      end do
+      if (i /= k) then
+        row = M(i,:) ; M(i,:) = M(k,:) ; M(k,:) = row
+        d = -d
+      end if
+      piv = M(k,k)
+      if (piv == 0.0_rk) then
+        d = 0.0_rk ; return
+      end if
+      d = d * piv
+      do j = k+1, n
+        f = M(j,k) / piv
+        M(j,k:n) = M(j,k:n) - f * M(k,k:n)
+      end do
+    end do
+    
+  end function det_lu
 
 end module material_hypoplasticity_isa_igs_gis_
